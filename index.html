@@ -325,7 +325,7 @@
         .mention-chip:hover { background: #DDD6FE; }
 
         /* Toast */
-        .toast { position: fixed; bottom: 24px; right: 24px; background: #1E293B; color: #fff; padding: 11px 18px; border-radius: 9px; font-size: .85rem; z-index: 200; opacity: 0; transform: translateY(8px); transition: all .25s; pointer-events: none; }
+        .toast { position: fixed; bottom: 24px; right: 24px; background: #1E293B; color: #fff; padding: 11px 18px; border-radius: 9px; font-size: .85rem; z-index: 200; opacity: 0; transform: translateY(8px); transition: all .25s; pointer-events: none; max-width: calc(100vw - 48px); word-break: keep-all; }
         .toast.show { opacity: 1; transform: translateY(0); }
 
         /* ── 파일 첨부 ── */
@@ -1155,6 +1155,7 @@ function toggleRoutine(id) {
     const todayKey = fmtDateKey();
     const history  = buildRoutineHistory(t);
     const wasDone  = history[todayKey] === true;
+    pushUndo(t, { prev: { status: t.status, doneAt: t.doneAt ?? null, doneHistory: buildRoutineHistory(t) } });
     if (wasDone) { delete history[todayKey]; } else { history[todayKey] = true; }
     db.collection('tasks').doc(id).update({
         doneHistory: history,
@@ -1162,7 +1163,8 @@ function toggleRoutine(id) {
         doneAt: wasDone ? null : Date.now()
     });
     logActivity('routine_toggle', id, t.title, wasDone ? '재시작' : '완료');
-    showToast(wasDone ? '다시 시작' : '완료 처리됨');
+    if (wasDone) showToast('다시 시작');
+    else showToast(UNDO_HINT, 2000);
 }
 
 function editPastRoutine(taskId, dk) {
@@ -1375,10 +1377,44 @@ function taskCard(t) {
 function quickStatus(id, s) {
     const task = tasks.find(x => x.id === id);
     if (!task) return;
+    pushUndo(task);
     db.collection('tasks').doc(id).update({ status: s, doneAt: s === '완료' ? Date.now() : null });
     logActivity('status', id, task.title, s);
-    showToast(`상태 변경: ${s}`);
+    statusToast(s);
 }
+
+// ── 상태 변경 되돌리기 (Ctrl+Z) ──
+const undoStack = [];
+const UNDO_HINT = '완료 누르고 나서도, Ctrl+Z를 누르시면 재설정 가능합니다.';
+
+function pushUndo(t, extra) {
+    undoStack.push(Object.assign({ id: t.id, title: t.title, prev: { status: t.status, doneAt: t.doneAt ?? null } }, extra));
+    if (undoStack.length > 30) undoStack.shift();
+}
+
+function statusToast(s) {
+    if (s === '완료') showToast(UNDO_HINT, 2000);
+    else showToast(`상태 변경: ${s}`);
+}
+
+function undoLast() {
+    const u = undoStack.pop();
+    if (!u) { showToast('되돌릴 작업이 없습니다', 1500); return; }
+    if (!tasks.some(x => x.id === u.id)) { showToast('삭제된 업무라 되돌릴 수 없습니다'); return; }
+    db.collection('tasks').doc(u.id).update(u.prev);
+    if (u.colOrder) { colOrder = u.colOrder; saveColOrder(); }
+    logActivity(u.prev.doneHistory ? 'routine_toggle' : 'status', u.id, u.title, `${u.prev.status} (되돌림)`);
+    showToast(`되돌림: ${u.title} → ${u.prev.status}`);
+}
+
+document.addEventListener('keydown', e => {
+    if (!(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey || e.code !== 'KeyZ') return;
+    const el = e.target;
+    if (el.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName)) return;
+    if (document.getElementById('app').style.display !== 'flex') return;
+    e.preventDefault();
+    undoLast();
+});
 
 // ── 드래그 앤 드롭 ──
 let dragId = null;
@@ -1411,12 +1447,13 @@ function drop(e, status) {
     if (!dragTask) return;
 
     if (dragTask.status !== status) {
+        pushUndo(dragTask, { colOrder: JSON.parse(JSON.stringify(colOrder)) });
         db.collection('tasks').doc(dragId).update({
             status,
             doneAt: status === '완료' ? Date.now() : null
         });
         logActivity('status', dragId, dragTask.title, status);
-        showToast(`상태 변경: ${status}`);
+        statusToast(status);
     }
 
     // 드롭 위치 계산
@@ -1914,14 +1951,16 @@ function saveTask() {
     const isRoutine = document.getElementById('f-routine').checked;
     if (editId) {
         const t = tasks.find(x => x.id === editId);
+        const becameDone = t && t.status !== '완료' && status === '완료';
         if (t) {
-            if (t.status !== status) logActivity('status', editId, title, status);
+            if (t.status !== status) { pushUndo(t); logActivity('status', editId, title, status); }
             const updates = { title, desc, assignee, status, priority, dueDate, isRoutine };
             if (t.status !== '완료' && status === '완료') updates.doneAt = Date.now();
             if (t.status === '완료' && status !== '완료') updates.doneAt = null;
             db.collection('tasks').doc(editId).update(updates);
         }
-        showToast('업무가 수정되었습니다.');
+        if (becameDone) showToast(UNDO_HINT, 2000);
+        else showToast('업무가 수정되었습니다.');
     } else {
         const id = pendingTaskId || Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
         db.collection('tasks').doc(id).set({
