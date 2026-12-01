@@ -846,7 +846,7 @@ function login() {
 function logout() { sessionStorage.removeItem('auth'); location.reload(); }
 
 // ── 데이터 ──
-let tasks = [], members = [], links = [], colOrder = {}, routineOrder = [], memberOrder = [], activity = [], dataLoaded = false;
+let tasks = [], members = [], links = [], colOrder = {}, routineOrder = [], memberOrder = [], hiddenMembers = [], activity = [], dataLoaded = false;
 let commentsUnsubscribe = null;
 let currentAttachments = [], pendingTaskId = null;
 
@@ -876,6 +876,7 @@ function loadData() {
         }
         if (data.kakaoKey !== undefined) CFG.kakaoKey = data.kakaoKey;
         memberOrder = data.memberOrder || [];
+        hiddenMembers = data.hiddenMembers || [];
         initKakao();
         updateAssigneeList();
         renderAll();
@@ -923,7 +924,7 @@ function personGridDrop(e) {
         const r = card.getBoundingClientRect();
         if (e.clientY < r.top + r.height / 2) { insertBefore = card.dataset.person; break; }
     }
-    const allA = getAllAssignees();
+    const allA = getActiveAssignees();
     const base = memberOrder.length ? [...memberOrder] : [...allA];
     const extras = allA.filter(a => !base.includes(a));
     const full = [...base, ...extras];
@@ -948,10 +949,14 @@ function getAllAssignees() {
     const fromTasks = tasks.map(t => t.assignee).filter(a => a && a.trim());
     return [...new Set([...members, ...fromTasks])];
 }
+// 삭제한 담당자를 뺀 목록 (카드·자동완성용). 완료 기록·분석은 getAllAssignees 그대로 사용
+function getActiveAssignees() {
+    return getAllAssignees().filter(a => !hiddenMembers.includes(a));
+}
 function updateAssigneeList() {
     const dl = document.getElementById('assignee-list');
     if (!dl) return;
-    dl.innerHTML = getAllAssignees().map(m => `<option value="${esc(m)}">`).join('');
+    dl.innerHTML = getActiveAssignees().map(m => `<option value="${esc(m)}">`).join('');
 }
 
 // ── 부팅 ──
@@ -1554,7 +1559,7 @@ function pTaskDue(dueDate) {
 
 function renderPersonSection() {
     const grid = document.getElementById('person-grid');
-    const allAssignees = getAllAssignees();
+    const allAssignees = getActiveAssignees();
     const incomplete = tasks.filter(t => t.status !== '완료' && !t.isRoutine);
     updateAssigneeList();
     if (!allAssignees.length) {
@@ -1585,7 +1590,7 @@ function renderPersonSection() {
                 </div>
                 <div style="display:flex;gap:4px;align-items:center">
                     <button class="p-add-task" onclick="event.stopPropagation();openAddTaskForPerson('${esc(m)}')" title="${esc(m)}에게 업무 추가">+</button>
-                    ${members.includes(m) ? `<button class="p-remove" onclick="event.stopPropagation();removeMember('${esc(m)}')" title="제거">✕</button>` : ''}
+                    <button class="p-remove" onclick="event.stopPropagation();removeMember('${esc(m)}')" title="담당자 삭제">✕</button>
                 </div>
             </div>
             <div class="person-card-body">
@@ -1603,7 +1608,7 @@ function renderPersonSection() {
     }).join('');
 
     // 미배정 업무 섹션
-    const unassigned = tasks.filter(t => t.status !== '완료' && !t.isRoutine && (!t.assignee || !t.assignee.trim()));
+    const unassigned = tasks.filter(t => t.status !== '완료' && !t.isRoutine && (!t.assignee || !t.assignee.trim() || hiddenMembers.includes(t.assignee.trim())));
     const usec = document.getElementById('unassigned-section');
     if (usec) {
         if (unassigned.length) {
@@ -1625,15 +1630,35 @@ function addMember() {
     const input = document.getElementById('new-member-input');
     const name = input.value.trim();
     if (!name) { showToast('이름을 입력하세요.'); return; }
-    if (getAllAssignees().includes(name)) { showToast('이미 있는 인원입니다.'); return; }
-    members.push(name);
-    saveMembers();
+    if (getActiveAssignees().includes(name)) { showToast('이미 있는 인원입니다.'); return; }
+    if (!members.includes(name)) members.push(name);
+    hiddenMembers = hiddenMembers.filter(m => m !== name);
+    db.doc('config/app').set({ members, hiddenMembers }, { merge: true });
     input.value = ''; showToast(`${name} 추가됨`);
 }
+// 업무를 이 이름으로 배정하면 삭제했던 담당자도 다시 보이게
+function unhideMember(name) {
+    if (!name || !hiddenMembers.includes(name)) return;
+    hiddenMembers = hiddenMembers.filter(m => m !== name);
+    db.doc('config/app').set({ hiddenMembers }, { merge: true });
+}
 function removeMember(name) {
-    if (!confirm(`'${name}'을 인원 목록에서 제거할까요?`)) return;
+    const active = tasks.filter(t => t.status !== '완료' && !t.isRoutine && t.assignee === name);
+    const msg = active.length
+        ? `'${name}' 담당자를 삭제할까요?\n\n진행중 업무 ${active.length}건은 '미배정'으로 옮겨집니다.\n완료된 업무 기록은 그대로 남습니다.`
+        : `'${name}' 담당자를 삭제할까요?\n\n완료된 업무 기록은 그대로 남습니다.`;
+    if (!confirm(msg)) return;
+    if (active.length) {
+        const batch = db.batch();
+        active.forEach(t => batch.update(db.collection('tasks').doc(t.id), { assignee: '' }));
+        batch.commit();
+    }
     members = members.filter(m => m !== name);
-    saveMembers(); showToast(`${name} 제거됨`);
+    memberOrder = memberOrder.filter(m => m !== name);
+    if (!hiddenMembers.includes(name)) hiddenMembers.push(name);
+    db.doc('config/app').set({ members, memberOrder, hiddenMembers }, { merge: true });
+    renderPersonSection();
+    showToast(`${name} 삭제됨`);
 }
 
 // ── 완료 업무 탭 ──
@@ -1949,6 +1974,7 @@ function saveTask() {
     const priority  = document.getElementById('f-priority').value;
     const dueDate   = document.getElementById('f-duedate').value;
     const isRoutine = document.getElementById('f-routine').checked;
+    unhideMember(assignee);
     if (editId) {
         const t = tasks.find(x => x.id === editId);
         const becameDone = t && t.status !== '완료' && status === '완료';
